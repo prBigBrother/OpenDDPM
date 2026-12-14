@@ -3,6 +3,8 @@ import Foundation
 final class ModelTransport: MonitorTransport {
     var state = MonitorStatus(mode: 0x24, main: .dp, secondary: .thunderbolt, localInput: .dp)
     var writes: [Int] = []
+    var onWrite: (() -> Void)?
+    var reads = 0
     var invalidReads = 0
     var offline = false
     var ambiguousWrite = false
@@ -13,6 +15,7 @@ final class ModelTransport: MonitorTransport {
         if args[0] == "list" { return "[]" }
         let register = Int(args[2].dropFirst(2), radix: 16)!
         if args[0] == "read" {
+            reads += 1
             if hidden { readsAfterHidden += 1; throw ControlError.message("hidden") }
             if invalidReads > 0 { invalidReads -= 1; return "65535" }
             switch register {
@@ -34,12 +37,15 @@ final class ModelTransport: MonitorTransport {
         default: state.secondary = VideoInput(code: value)
         }
         hidden = state.main != .dp && (state.mode == 0 || state.secondary != .dp)
+        onWrite?()
         if ambiguousWrite { ambiguousWrite = false; throw ControlError.message("reply lost after accepted write") }
         return ""
     }
 }
 
 actor GatedEngine: MonitorControlling {
+    nonisolated let completesPresetWithoutMacSession: Bool
+    init(remote: Bool = false) { completesPresetWithoutMacSession = remote }
     var started: [UUID] = []
     var active = 0
     var maxActive = 0
@@ -50,9 +56,11 @@ actor GatedEngine: MonitorControlling {
     func status(serial: String) -> MonitorStatus { current }
     var stalePowerReadback = false
     func useStalePowerReadback() { stalePowerReadback = true }
+    func changeObservedInput() { current.main = .thunderbolt; current.secondary = .dp; current.mode = 0x24 }
     func setPower(_ on: Bool, serial: String) async throws { if !stalePowerReadback { current.power = on ? 1 : 4 } }
     func apply(_ preset: DisplayPreset, configuration: AppConfiguration, request: UUID,
                isCurrent: @escaping @Sendable () async -> Bool,
+               willWrite: @escaping @Sendable () async -> Bool,
                progress: @escaping @Sendable (String) async -> Void) async throws -> ApplyResult {
         active += 1; maxActive = max(active, maxActive); started.append(preset.id)
         await withCheckedContinuation { gate = $0 }
@@ -86,6 +94,89 @@ struct CoordinatorTests {
         for _ in 0..<200 { if !coordinator.busy { return }; try? await Task.sleep(nanoseconds: 5_000_000) }
         check(false, "worker drains")
     }
+    static func checkLocalReconnect(configuration: AppConfiguration, journal: TransitionJournal) async throws {
+        // The Dell swaps the split inputs before it can turn off split mode.
+        // Either step may disconnect the only display and lock the Mac.
+        let target = configuration.presets[0]
+        for timeout in [false, true] {
+            let transport = ModelTransport()
+            transport.state = MonitorStatus(mode: 0x24, main: .thunderbolt, secondary: .dp, localInput: .dp)
+            let timing = EngineTiming(transition: 2, discovery: 0.2, command: 0.1, poll: 0.002, initialSettle: 0.04)
+            let engine = MonitorEngine(transport: transport, timing: timing, journal: journal)
+            let coordinator = PresetCoordinator(engine: engine, journal: journal,
+                                                reconnectWindow: timeout ? .milliseconds(250) : .seconds(12))
+            transport.onWrite = { [weak coordinator] in
+                Task { @MainActor in coordinator?.setAvailability("Display detached") }
+            }
+            let id = try coordinator.submit(target, configuration: configuration)
+            for step in 1...(timeout ? 1 : 2) {
+                for _ in 0..<150 {
+                    if coordinator.waitingForUnlock { break }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                check(coordinator.waitingForUnlock && coordinator.state.phase == "unavailable",
+                      "Reconfiguration suspends the local operation until an unlock event")
+                let before = transport.reads
+                if !timeout && step == 1 {
+                    coordinator.setAvailability(nil)
+                    coordinator.setAvailability("Locked again")
+                }
+                try await Task.sleep(for: .milliseconds(10))
+                check(transport.writes.count == step && transport.reads == before, "No DDC activity during lock")
+                do {
+                    _ = try coordinator.submit(configuration.presets[1], configuration: configuration)
+                    check(false, "Locked Mac accepted a new preset")
+                } catch { check(true, "Lock still rejects other commands") }
+                if timeout { break }
+                coordinator.setAvailability(nil)
+                coordinator.setAvailability(nil) // Wake and unlock can both report an active session.
+                for _ in 0..<100 where coordinator.waitingForUnlock { await Task.yield() }
+                check(!coordinator.waitingForUnlock, "Unlock releases the pending step without waiting for a timer tick")
+            }
+            await drain(coordinator)
+            if timeout {
+                coordinator.setAvailability(nil)
+                coordinator.refresh(configuration: configuration)
+                await drain(coordinator)
+                check(transport.writes == [0x60], "Late unlock never continues the expired request")
+                check(coordinator.receipts.first?.phase == "failed", "Timeout has a terminal receipt")
+            } else {
+                check(transport.writes == [0x60, 0xe9], "Each step executes exactly once across two reconnects")
+                check(coordinator.receipts.count == 1 && coordinator.receipts.first?.id == id &&
+                      coordinator.receipts.first?.phase == "verified", "The original request completes")
+                check(coordinator.state.monitor?.matches(target) == true, "Verified full-screen DisplayPort")
+            }
+        }
+    }
+    static func checkSplitReconnect(configuration: AppConfiguration, journal: TransitionJournal) async throws {
+        // The Dell restores a remembered Thunderbolt secondary when split mode
+        // is enabled. Only the main input swap is still needed after unlocking.
+        let target = DisplayPreset(name: "Work + personal", layout: .equal, main: .thunderbolt, secondary: .dp)
+        let transport = ModelTransport()
+        transport.state = MonitorStatus(mode: 0, main: .dp, secondary: .thunderbolt, localInput: .dp)
+        let timing = EngineTiming(transition: 0.35, discovery: 0.2, command: 0.1, poll: 0.002, initialSettle: 0.02)
+        let engine = MonitorEngine(transport: transport, timing: timing, journal: journal)
+        let coordinator = PresetCoordinator(engine: engine, journal: journal)
+        transport.onWrite = { [weak coordinator] in
+            Task { @MainActor in coordinator?.setAvailability("Display detached") }
+        }
+        let id = try coordinator.submit(target, configuration: configuration)
+        for step in 1...2 {
+            for _ in 0..<200 {
+                if coordinator.waitingForUnlock { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            check(coordinator.waitingForUnlock, "Switch to split mode suspends during display changes")
+            try await Task.sleep(for: .milliseconds(240))
+            check(transport.writes.count == step, "No step runs before unlock")
+            coordinator.setAvailability(nil)
+        }
+        await drain(coordinator)
+        check(transport.writes == [0xe9, 0x60], "Skip the secondary input already restored by the Dell")
+        check(coordinator.state.monitor?.matches(target) == true, "Verify both inputs in order after the split")
+        check(coordinator.receipts.first?.id == id && coordinator.receipts.first?.phase == "verified",
+              "Unlock time does not exhaust the active monitor budget")
+    }
     static func checkSessionRecovery(configuration: AppConfiguration, journal: TransitionJournal) async throws {
         let engine = GatedEngine(), coordinator = PresetCoordinator(engine: engine, journal: journal)
         let preset = configuration.presets[1]
@@ -118,6 +209,43 @@ struct CoordinatorTests {
         check(afterRecovery == [preset.id], "recovery never replays a preset automatically")
         let trace = try String(contentsOf: journal.url, encoding: .utf8)
         check(trace.contains("request-rejected") && trace.contains("session-available") && trace.contains("session-unavailable"), "journal records session changes and rejected requests without an in-flight transition")
+    }
+    static func checkRemoteSessionLoss(configuration: AppConfiguration, journal: TransitionJournal) async throws {
+        let engine = GatedEngine(remote: true), coordinator = PresetCoordinator(engine: engine, journal: journal)
+        var clientWakeQueries = 0
+        coordinator.wakeConfigurationProvider = { clientWakeQueries += 1; return nil }
+        let a = configuration.presets[0], b = configuration.presets[1]
+        let id = try coordinator.submit(b, configuration: configuration)
+        await waitForStart(engine, 1)
+        coordinator.setAvailability("Display transition locked Mac")
+        check(coordinator.busy, "dispatched remote preset survives session loss")
+        do { _ = try coordinator.submit(a, configuration: configuration); check(false, "new remote request while locked") }
+        catch { check(true, "session loss still rejects new requests") }
+        await engine.release(); await drain(coordinator)
+        check(coordinator.receipts.first { $0.id == id }?.phase == "verified", "remote receipt completes after session loss")
+        check(coordinator.state.phase == "unavailable" && coordinator.state.observedAt == nil, "remote completion does not pretend the Mac is unlocked")
+        coordinator.setAvailability(nil); coordinator.refresh(configuration: configuration); await drain(coordinator)
+        check(coordinator.state.verifiedPresetID == b.id, "unlock refresh reconciles the completed preset")
+        let started = await engine.started
+        check(started == [b.id], "unlock does not replay the remote preset")
+        check(clientWakeQueries == 0, "ESP32 transitions and observed changes never run Mac-side Wake")
+
+        let old = try coordinator.submit(a, configuration: configuration)
+        await waitForStart(engine, 2); coordinator.setAvailability("locked")
+        coordinator.setAvailability(nil)
+        let newer = try coordinator.submit(b, configuration: configuration)
+        await engine.release(); await waitForStart(engine, 3); await engine.release(); await drain(coordinator)
+        check(coordinator.receipts.first { $0.id == old }?.phase == "superseded", "new intent still cancels the old remote preset")
+        check(coordinator.receipts.first { $0.id == newer }?.phase == "verified", "new remote intent wins after unlock")
+
+        var waiting = true
+        coordinator.beforeTransition = { while waiting { try? await Task.sleep(nanoseconds: 1_000_000) } }
+        let queued = try coordinator.submit(a, configuration: configuration)
+        await Task.yield(); coordinator.setAvailability("locked before dispatch"); waiting = false
+        await drain(coordinator)
+        check(coordinator.receipts.first { $0.id == queued }?.phase == "failed", "undispatched remote work is cancelled on lock")
+        let finalStarted = await engine.started
+        check(finalStarted.count == 3, "locked queued work never reaches the remote engine")
     }
     static func checkPreviousAfterLaunch(configuration: AppConfiguration, journal: TransitionJournal) async throws {
         var pair = configuration; pair.presets = Array(configuration.presets.prefix(2))
@@ -161,7 +289,54 @@ struct CoordinatorTests {
         let b = DisplayPreset(name: "B", layout: .equal, main: .dp, secondary: .thunderbolt)
         let c = DisplayPreset(name: "C", layout: .largeLeft, main: .dp, secondary: .thunderbolt)
         configuration.presets = [a, b, c]
+        try await checkLocalReconnect(configuration: configuration, journal: journal)
+        try await checkSplitReconnect(configuration: configuration, journal: journal)
+        let remoteRoute = GatedEngine(remote: true), macRoute = GatedEngine()
+        let routing = PresetCoordinator(engine: remoteRoute, journal: journal)
+        routing.beforeTransition = {
+            check(routing.replaceEngine(macRoute), "Preflight may change routes before dispatch")
+        }
+        let fallbackID = try routing.submit(a, configuration: configuration)
+        await waitForStart(macRoute, 1)
+        check(!routing.replaceEngine(remoteRoute), "Cannot change route during a write")
+        await macRoute.release()
+        await drain(routing)
+        let sentRemotely = await remoteRoute.started
+        check(sentRemotely.isEmpty, "A fallback command is dispatched only once")
+        check(routing.state.verifiedPresetID == a.id, "Local route verifies normally")
+        check(routing.replaceEngine(remoteRoute), "Controller can return while idle")
+        check(routing.state.observedLayout == nil && routing.state.confirmedPower == nil, "Changing routes requires new readback")
+        check(routing.receipts.contains { $0.id == fallbackID && $0.phase == "verified" }, "Route changes preserve receipts")
+        routing.beforeTransition = nil
+        let uncertain = try routing.submit(b, configuration: configuration)
+        await waitForStart(remoteRoute, 1)
+        check(!routing.replaceEngine(macRoute), "Dispatched ESP32 command cannot cross transports")
+        await remoteRoute.release(failure: true)
+        await drain(routing)
+        check(routing.replaceEngine(macRoute), "Can recover after a failed command")
+        let sentLocally = await macRoute.started
+        check(sentLocally == [a.id] && routing.receipts.last?.id == uncertain && routing.receipts.last?.phase == "failed",
+              "No replay after an ambiguous response")
+        routing.refresh(configuration: configuration, quietly: true)
+        check(!routing.replaceEngine(remoteRoute), "Quiet observation must finish before switching")
+        var observation = TransitionState()
+        observation.monitor = MonitorStatus(mode: 0, main: .dp, secondary: nil, localInput: .dp)
+        observation.phase = "verified"
+        observation.verifiedPresetID = a.id
+        check(observation.matchingPreset(in: configuration) == nil, "Power alone cannot verify an old layout")
+        observation.observedAt = Date()
+        check(observation.matchingPreset(in: configuration) == a, "Readback identifies current preset")
+        var changed = configuration
+        changed.presets[0].main = .hdmi
+        check(observation.matchingPreset(in: changed) == nil, "Editing a source removes the verified marker")
+        changed.presets[1].layout = .full
+        check(observation.matchingPreset(in: changed)?.id == b.id, "New matching preset follows readback")
+        observation.previousPresetID = b.id
+        check(observation.previousPreset(in: changed)?.id == c.id, "Previous skips the new match and hidden presets")
+        observation.phase = "failed"
+        check(observation.observedLayout == nil, "Failed refresh never shows cached layout as current")
         try await checkSessionRecovery(configuration: configuration, journal: journal)
+        try await checkRemoteSessionLoss(configuration: configuration, journal: journal)
         try await checkPreviousAfterLaunch(configuration: configuration, journal: journal)
         let gated = GatedEngine(), coordinator = PresetCoordinator(engine: gated, journal: journal)
         let first = try coordinator.submit(a, configuration: configuration)
@@ -258,6 +433,14 @@ struct CoordinatorTests {
         for invalid in ["GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"] {
             do { _ = try HTTPRequest.parse(Data(invalid.utf8)); check(false, "malformed HTTP rejected") } catch { check(true, "malformed HTTP rejected") }
         }
+        func powerBody(_ text: String) throws -> Bool {
+            try HTTPRequest(method: "POST", path: "/power", headers: [:], body: Data(text.utf8)).powerIntent()
+        }
+        for invalid in [#"{"power":false}"#, #"{"active":1}"#, #"{"power":9}"#, #"{"power":"oops"}"#,
+                        #"{"active":true,"power":"standby"}"#, #"{"power":null}"#] {
+            check((try? powerBody(invalid)) == nil, "invalid power intent must not reach the monitor")
+        }
+        check((try? powerBody(#"{"active":false}"#)) == false && (try? powerBody(#"{"power":1}"#)) == true, "typed power commands")
         let powerEngine = GatedEngine()
         await powerEngine.useStalePowerReadback()
         let powerCoordinator = PresetCoordinator(engine: powerEngine, journal: journal)
@@ -274,6 +457,27 @@ struct CoordinatorTests {
         try await powerCoordinator.setPower(true, configuration: configuration)
         await drain(powerCoordinator)
         check(wakeAttempts == 1, "explicit power on permits wake again")
+        let powerID = try powerCoordinator.submitPower(false, configuration: configuration) { _ in }
+        check(powerCoordinator.currentPower() == nil && powerCoordinator.receipts.last?.phase == "queued", "accepted power is not readback")
+        do {
+            _ = try powerCoordinator.submitPower(true, configuration: configuration) { _ in }
+            fatalError("Overlapping opposite power commands accepted")
+        } catch {}
+        await drain(powerCoordinator)
+        check(powerCoordinator.receipts.last?.id == powerID && powerCoordinator.receipts.last?.phase == "verified" && powerCoordinator.currentPower() == 4, "D6 confirmation completes the exact receipt")
+        powerCoordinator.setAvailability("locked")
+        check(powerCoordinator.currentPower() == nil, "lost session invalidates old D6")
+        // Passive observation of a preset applied by ESP32 must never wake again.
+        let observerEngine = GatedEngine()
+        let observer = PresetCoordinator(engine: observerEngine, journal: journal)
+        var remoteConfiguration = configuration
+        let controllerSettings = ESP32MonitorConfiguration(enabled: true, endpoint: "http://127.0.0.1:1", token: "test-token-123456")
+        remoteConfiguration.esp32Monitor = controllerSettings
+        remoteConfiguration.wakeup = WakeConfiguration(enabled: true, endpoint: controllerSettings.endpoint, token: controllerSettings.token, inputs: ["dp": "AA:BB:CC:DD:EE:FF"])
+        observer.refresh(configuration: remoteConfiguration); await drain(observer)
+        await observerEngine.changeObservedInput()
+        observer.refresh(configuration: remoteConfiguration); await drain(observer)
+        check(observer.state.wakeWarning == nil, "ESP32-owned input changes never invoke the Mac wake client")
         print("PASS: \(count) coordinator, readiness, recovery and deadline assertions")
     }
 }

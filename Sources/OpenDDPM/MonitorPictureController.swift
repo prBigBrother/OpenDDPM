@@ -51,7 +51,7 @@ final class MonitorControls: ObservableObject {
     }
     private var inFlightBrightness: Int?
     private var lastRefreshStarted: TimeInterval = -.infinity
-    var nativeObservationIdentity: String { "\(serial):\(displayID ?? 0)" }
+    var nativeObservationIdentity: String { generation.uuidString }
     private var displayID: UInt32?
     private var serial = ""
     private let brightnessChanges: BrightnessChangeNotifying
@@ -154,8 +154,8 @@ final class MonitorControls: ObservableObject {
     func connect(serial: String, engine: MonitorEngine, displayID: UInt32? = nil) {
         let displayChanged = self.displayID != displayID
         self.displayID = displayID
-        guard self.serial != serial || self.engine == nil || displayChanged else { return }
-        let sameMonitor = self.serial == serial && self.engine != nil
+        guard self.serial != serial || self.engine !== engine || displayChanged else { return }
+        let sameMonitor = self.serial == serial && self.engine === engine
         if sameMonitor, let activeRequest, activeRequest.isPicture,
            !requests.contains(where: { $0.key == activeRequest.key }) {
             requests.insert(activeRequest, at: 0)
@@ -186,12 +186,13 @@ final class MonitorControls: ObservableObject {
             if !requests.isEmpty { break }
             guard token == generation, allowsControl?() == true else { return }
             do {
-                let value = try await engine.readPicture(feature.register, serial: target, displayID: targetDisplay)
+                let value = try await engine.readPicture(feature.register, serial: target, displayID: targetDisplay, background: ifStale)
                 guard token == generation else { return }
                 guard feature.accepts(value) else { throw ControlError.message("Unsupported value: \(value)") }
                 values[feature.register] = value; failures[feature.register] = nil
                 if feature.register == 0x10 { preciseBrightness = Double(value) }
-            } catch {
+            } catch BackgroundMonitorError.quiet { return }
+            catch {
                 guard token == generation else { return }
                 // Keep confirmed values editable after transient read failures.
                 failures[feature.register] = error.localizedDescription
@@ -305,7 +306,7 @@ final class MonitorControls: ObservableObject {
                                 onBrightnessVerified?(actual)
                                 return
                             }
-                        } catch { last = error.localizedDescription }
+                        } catch { confirmations = 0; last = error.localizedDescription }
                         // Yield between reads, so a new key can preempt verification.
                         try await Task.sleep(nanoseconds: 150_000_000)
                     }

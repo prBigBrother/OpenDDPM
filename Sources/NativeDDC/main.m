@@ -137,7 +137,7 @@ static BOOL transaction(NativeDisplay *display, uint8_t code, BOOL writing, uint
     packet[size - 1] = 0x6e ^ 0x51;
     for (int i = 0; i < size - 1; i++) packet[size - 1] ^= packet[i];
     BOOL success = NO;
-    for (int attempt = 0; attempt < 4 && !success; attempt++) {
+    for (int attempt = 0; attempt < (writing ? 1 : 4) && !success; attempt++) {
         usleep(50000);
         IOReturn sent = writeI2C(service, chip, 0x51, packet, size);
         if (getenv("OPENDDPM_DEBUG")) fprintf(stderr, "write result=%x\n", sent);
@@ -173,7 +173,7 @@ static BOOL transaction(NativeDisplay *display, uint8_t code, BOOL writing, uint
             request.sendBuffer = (vm_address_t)packet; request.sendBytes = size;
             request.replyTransactionType = kIOI2CNoTransactionType;
             BOOL sent = IOI2CSendRequest(connection, 0, &request) == KERN_SUCCESS && request.result == KERN_SUCCESS;
-            if (sent && writing) { IOI2CInterfaceClose(connection, 0); return YES; }
+            if (writing) { IOI2CInterfaceClose(connection, 0); return sent; }
             if (!sent) continue;
             usleep(80000);
             // Separate read avoids Intel framebuffer combined-DDC transaction limitations.

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+add_compile_definitions(BLE_LAYER_NUM_BLE_ENDPOINTS=3)
+set(PROJECT_VER "0.1.0-esp32-experimental")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(openddpm_controller)

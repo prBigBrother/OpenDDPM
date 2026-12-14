@@ -33,6 +33,12 @@ struct DisplayPreset: Codable, Identifiable, Equatable {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ControlError.message("Give this preset a name.") }
         if layout != .full && main == secondary { throw ControlError.message("Choose two different inputs for a split layout.") }
     }
+    func validateForEditing() throws {
+        try validate()
+        guard name.utf8.count <= 256, !name.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+            throw ControlError.message("Use a preset name of up to 256 UTF-8 bytes without control characters.")
+        }
+    }
     static var defaults: [Self] {
         [Self(name: "Two desks", layout: .equal, main: .thunderbolt, secondary: .dp),
          Self(name: "HDMI focus", layout: .largeLeft, main: .hdmi, secondary: .thunderbolt),
@@ -44,6 +50,9 @@ struct DisplayPreset: Codable, Identifiable, Equatable {
 }
 
 struct AppConfiguration: Codable {
+    var esp32Monitor: ESP32MonitorConfiguration? = nil
+    var esp32PresetRevision: Int? = nil
+    var esp32PresetPending: Bool? = nil
     var wakeup: WakeConfiguration? = nil
     var schemaVersion = 1
     var monitorSerial = ""
@@ -52,7 +61,29 @@ struct AppConfiguration: Codable {
     var inputConfirmed = false
     var keepLocalVisible = true
     var presets = DisplayPreset.defaults
+    var presetExport: AppConfiguration {
+        // Only presets (including hotkeys) are portable. Keep the existing file format.
+        AppConfiguration(presets: presets)
+    }
+
+    func replacingPreset(_ preset: DisplayPreset, original: DisplayPreset?) throws -> AppConfiguration {
+        try preset.validateForEditing()
+        var candidate = self
+        if let original {
+            guard preset.id == original.id, let index = presets.firstIndex(of: original) else {
+                throw ControlError.message("This preset changed or was removed. Reopen it to edit the latest version.")
+            }
+            candidate.presets[index] = preset
+        } else {
+            guard presets.count < 100 else { throw ControlError.message("Up to 100 presets can be stored.") }
+            candidate.presets.append(preset)
+        }
+        try candidate.validate()
+        return candidate
+    }
+
     func validate() throws {
+        if esp32Monitor?.enabled == true { try esp32Monitor?.validate() }
         guard schemaVersion == 1 else { throw ControlError.message("This configuration uses an unsupported format.") }
         guard !monitorSerial.contains("\n"), monitorSerial.count < 200, presets.count <= 100 else { throw ControlError.message("Invalid monitor or preset data.") }
         guard Set(presets.map(\.id)).count == presets.count else { throw ControlError.message("Preset IDs must be unique.") }
@@ -60,6 +91,26 @@ struct AppConfiguration: Codable {
         let shortcuts = presets.compactMap(\.shortcut)
         for shortcut in shortcuts { try shortcut.validate() }
         guard Set(shortcuts.map(\.identity)).count == shortcuts.count else { throw ControlError.message("Presets must use different hotkeys.") }
+    }
+}
+
+/// Optional so configurations from releases before the ESP32 experiment still load.
+struct ESP32MonitorConfiguration: Codable, Equatable {
+    var enabled = false
+    var endpoint = "http://openddpm-c3.local"
+    var token = ""
+
+    func validate() throws {
+        guard endpoint.count <= 512, let url = URLComponents(string: endpoint),
+              ["http", "https"].contains(url.scheme ?? ""), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.isEmpty || url.path == "/", url.port.map({ (1...65535).contains($0) }) ?? true else {
+            throw ControlError.message("Enter the ESP32 HTTP(S) address without a path or credentials.")
+        }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+        guard (16...128).contains(token.utf8.count), token.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw ControlError.message("Enter the ESP32 access token (16–128 letters, digits, - or _).")
+        }
     }
 }
 
@@ -85,11 +136,11 @@ struct MonitorStatus: Codable, Equatable {
     var secondary: VideoInput?
     var localInput: VideoInput?
     var power: Int? = 1
-    var isPoweredOn: Bool { power != 4 }
+    var isPoweredOn: Bool { power == 1 }
     var layout: SplitLayout? { SplitLayout.allCases.first { $0.code == mode } }
     var description: String {
         let base = "\(layout?.title ?? String(format: "Mode 0x%02X", mode)) · \(main.short)" + (mode != 0 ? " + \(secondary?.short ?? "?")" : "")
-        return power == 4 ? "\(base) · Standby" : base
+        return power == nil ? "\(base) · Power unknown" : power == 4 ? "\(base) · Standby" : base
     }
     func matches(_ preset: DisplayPreset) -> Bool { mode == preset.layout.code && main == preset.main && (mode == 0 || secondary == preset.secondary) }
 }
@@ -172,5 +223,6 @@ enum ConfigurationFile {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(configuration).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

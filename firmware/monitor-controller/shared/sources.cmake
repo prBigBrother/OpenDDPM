@@ -1,0 +1,9 @@
+set(OPENDDPM_MONITOR_SOURCES
+    "../../shared/controller.cpp"
+    "../../shared/cec.cpp"
+    "../../shared/hdmi_settings.cpp"
+    "../../shared/presets.cpp"
+    "../../shared/shared_bus.c"
+    "../../protocol/ddc.c"
+    "../../protocol/preset_plan.c"
+    "../../protocol/cec_wire.c")

@@ -1,0 +1,1 @@
+cJSON host-test dependency, copied without modification from ESP-IDF v5.5.1's components/json/cJSON checkout. MIT license in LICENSE. Production firmware continues using IDF's component. Vendoring keeps the ordinary regression suite offline and independent of an ESP toolchain.

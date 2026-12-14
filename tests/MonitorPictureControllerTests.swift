@@ -69,6 +69,18 @@ final class TestBrightnessChanges: BrightnessChangeNotifying {
         controls.allowsControl = { true }
         controls.updateHDR(false)
         await controls.refresh()
+        let switched = MonitorControls()
+        switched.connect(serial: "TEST", engine: engine)
+        switched.allowsControl = { true }
+        await switched.refresh()
+        let oldIdentity = switched.nativeObservationIdentity
+        let other = QueueTransport()
+        other.registers[0x10] = 38
+        let otherEngine = MonitorEngine(transport: other, timing: EngineTiming(), journal: journal)
+        switched.connect(serial: "TEST", engine: otherEngine)
+        precondition(switched.values.isEmpty && oldIdentity != switched.nativeObservationIdentity)
+        await switched.refresh(ifStale: true)
+        precondition(switched.displayedBrightness == 38, "A route change must rebind picture controls even with the same serial and nil display ID")
         let initialReads = transport.reads
         await controls.refresh(ifStale: true)
         precondition(transport.reads == initialReads, "Background poll must not restart picture reads immediately")

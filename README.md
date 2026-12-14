@@ -35,6 +35,10 @@ Picture-in-Picture layout and assigns each video source to the correct region.
 
 ## Download and install
 
+OpenDDPM 0.6.0 runs on macOS 13 or later on Apple Silicon and Intel.
+It controls a supported Dell display directly through the Mac’s video cable.
+The [release notes](docs/RELEASE-0.6.0.md) cover installation and compatibility.
+
 1. Download the DMG or ZIP from the [release page](https://github.com/prBigBrother/OpenDDPM/releases/latest).
 2. Drag **OpenDDPM.app** to **Applications**.
 3. Open OpenDDPM and use **Monitor & inputs** to discover the monitor, select the
@@ -46,6 +50,26 @@ macOS may block a downloaded copy on first launch. After attempting to open it,
 use **System Settings → Privacy & Security → Open Anyway** and confirm. Do not
 disable Gatekeeper. Developer ID signing/notarization can be added when an Apple
 Developer certificate is available.
+
+## Using the redesigned Mac app
+
+After setup, **Presets** opens first in the configuration window. The diagram
+shows the last layout read from the monitor. The footer shows when it was read.
+During Silent HDMI, a cached layout can be older than the current picture.
+**Retry verification** requests a fresh reading without reapplying the preset.
+
+- Use **New preset** to compare the six layouts. The preview follows your input
+  choices. Saving a preset does not switch the monitor.
+- Drag presets into order. The first four appear in the menu bar. **Show all**
+  expands the menu, and **All presets…** opens the editor window. With more than
+  six presets, search by preset name or input. Clear the search to reorder.
+- **Blocked** opens **Monitor & inputs** so you can review which cable belongs
+  to this Mac and whether **Keep this Mac visible** is enabled.
+- **Previous** shows the last eligible preset. When there is no usable history,
+  **Switch to** shows the fallback target before you select it.
+- If another Mac changed a preset while you were editing, reopen the latest
+  version before saving. For a controller sync conflict, export any local
+  presets you want to keep before reloading from ESP32.
 
 ## Native monitor control and hotkeys
 
@@ -65,6 +89,31 @@ Duplicate bindings are rejected and macOS registration conflicts are shown.
 Presets blocked by **Keep this Mac visible** also have their hotkeys disabled.
 Bindings are saved with your presets and included in preset export/import.
 
+## Automatic Mac fallback
+
+The public app uses an existing controller configuration if present. To set up
+a new controller, [build from source](#build-from-source) with the ESP32 tab
+enabled. Controller firmware 0.4.4 supports **ESP32 → Background checks → Silent HDMI**
+to pause controller polling while HDMI is visible. See the
+[controller guide](firmware/monitor-controller/README.md).
+
+Leave **ESP32 → Control monitor through ESP32** on to prefer the controller.
+After two failed network checks, OpenDDPM switches to DDC/CI over this Mac’s
+display cable. The sidebar and menu show **Mac fallback**. Turn the setting
+off to stay on Mac control without restarting the app.
+
+OpenDDPM checks the controller’s cached status at startup, about every eight
+seconds while unlocked, and before sending a preset or power command to ESP32.
+It never repeats a dispatched command over the other connection. Authentication
+and monitor identity errors require attention and do not trigger fallback.
+When ESP32 returns, OpenDDPM syncs presets before handing control back.
+Offline edits stay on the Mac if the controller’s copy has also changed.
+
+Direct control needs a working DDC/CI connection to the configured monitor.
+Some layouts disconnect the Mac, which can prevent verification or switching
+back. **Keep this Mac visible** helps avoid that. The Mac cannot take over the
+controller’s HDMI-CEC, Bluetooth wake or standalone Apple Home functions.
+
 ## Monitor support and switching behavior
 
 The app is designed and hardware-tested with **Dell U4025QW**. Other
@@ -80,7 +129,7 @@ Transitions wait for monitor readback instead of sleeping four seconds after eve
 write. A single coordinator owns all UI, hotkey and automation requests. A new
 selection replaces the pending target; the current hardware operation finishes
 before the next target is planned from actual state. Readiness checks and helper
-calls share a 25-second transition deadline. Monitor firmware and macOS display
+calls share a 25-second budget for active monitor work. Monitor firmware and macOS display
 rediscovery still determine the physical switching time.
 
 The app distinguishes selected, applying, verified and unverified states.
@@ -94,6 +143,15 @@ first allowed preset. Presets that would hide this Mac are skipped while
 Preset commands and status refreshes check the live console session, so a missed
 unlock notification does not leave control blocked until a restart. Commands
 remain blocked while the Mac is asleep, locked, or in an inactive session.
+Changing an input or split layout can briefly disconnect the Mac’s only display.
+For a preset that keeps this Mac visible, the macOS unlock or session activation
+event resumes the switch as soon as OpenDDPM confirms the session is active.
+It checks the monitor’s response before continuing the same request. The
+time spent waiting for unlock is separate from monitor work. Reconnection is
+allowed for up to 60 seconds from the first local input or layout write, across
+all steps of the preset. After that, unlock the Mac and select the preset again. OpenDDPM will plan the remaining steps from the
+monitor’s current settings.
+
 The local journal at `~/Library/Logs/OpenDDPM/transitions.jsonl` records request
 IDs, the write plan, I/O timings, readback, session availability changes and
 requests rejected because the session is unavailable; it rotates at 2 MB.
@@ -120,13 +178,33 @@ cd OpenDDPM
 ./scripts/package.sh
 ```
 
+ESP32 monitor, HomeKit pairing and Bluetooth wake settings are grouped in the
+**ESP32** sidebar tab. Local builds include it by default. GitHub Actions builds
+its distributable app without this tab, while preserving standard Mac-based
+Apple Home support. To produce the same variant locally, use a separate output
+directory:
+
+```sh
+ENABLE_ESP32_SETTINGS=0 BUILD_DIR="$PWD/build/no-esp32-settings" ./scripts/build.sh
+```
+
+`ENABLE_ESP32_SETTINGS=1` restores the tab. The flag hides its interface at
+compile time; it does not remove ESP32 transport or Bluetooth wake support,
+erase saved settings, or change an already configured controller. The two
+variants share the same app identity and settings if installed for the same
+macOS user.
+
+When packaging a build for GitHub, set `REQUIRE_ESP32_SETTINGS=0` as well.
+Packaging checks the built app's feature flag and fails if the tab was enabled.
+
 Outputs:
 
 - `build/OpenDDPM.app` — universal signed app; ad-hoc signing is the default
   unless a signing identity or an existing local development identity is configured.
-- `dist/OpenDDPM-0.5.1-universal.dmg` — drag-to-Applications installer.
-- `dist/OpenDDPM-0.5.1-universal.zip` — portable application bundle.
-- `dist/SHA256SUMS.txt` — asset checksums.
+- `dist/0.6.0/OpenDDPM-0.6.0-universal.dmg` — drag-to-Applications installer.
+- `dist/0.6.0/OpenDDPM-0.6.0-universal.zip` — portable application bundle.
+- `dist/0.6.0/SHA256SUMS.txt` — public asset checksums.
+- `local/packages/0.6.0/` — packages built with the ESP32 settings tab enabled.
 
 Set `VERSION=…` when building a new version. To sign with Developer ID, set
 `SIGNING_IDENTITY="Developer ID Application: …"` before building; notarize the
@@ -145,9 +223,16 @@ compiled and packaged, but has not yet been verified on physical Intel hardware.
 ## Configuration and privacy
 
 Settings live at `~/Library/Application Support/OpenDDPM/configuration.json`.
-OpenDDPM discovers your monitor locally, stores your presets on your Mac, and
-does not upload configuration or monitor identifiers. Release/source links open
-in your browser. No account, telemetry, or remote service is required for control.
+Keep this file private. It can include controller credentials. With ESP32
+monitor control enabled, OpenDDPM shares presets and the monitor serial with
+the configured controller. Bluetooth wake assignments can also sync to it.
+
+Use **Presets** and the actions menu next to **New preset** to export a JSON
+file for another Mac. This build preserves preset names, identifiers, order,
+layouts, inputs and hotkeys. It omits your monitor serial, controller credentials
+and wake devices. Import replaces the preset list and hotkeys while preserving
+the receiving Mac’s monitor setup. Export your current list first if you need
+to keep it.
 
 ## License and credits
 
@@ -183,7 +268,10 @@ The API binds only to `127.0.0.1:57571`. Its bearer credential is stored with mo
 0600 at `~/Library/Application Support/OpenDDPM/control.json`. Do not share or
 commit that file. Commands: `GET /presets`, `GET /status`, `POST /apply` with
 `{"preset":"UUID"}`, `GET /requests/UUID`, `POST /previous`, and `POST /refresh`.
-Status is cached; refresh is queued through the same coordinator.
+`GET /power` reports `unknown` when a fresh power observation or the Mac session is unavailable.
+`POST /power` accepts `{"active":true}` or `{"power":"standby"}` and returns HTTP 202
+with a request ID. Poll its receipt for D6 verification. A quiet refresh with
+`{"quiet":true}` uses the C3 observation and its original timestamp.
 Request receipts retain the latest 100 requests for the current app session.
 
 ## Apple Home
@@ -207,10 +295,10 @@ survives service reinstallations.
 
 The bridge starts at login. **Stop** removes its login service but preserves
 pairings. The Mac must be awake, OpenDDPM must be running, and its DDC control
-channel must survive the selected layout. An independent USB controller is not
-implemented in this version. Monitor power commands are unsupported; the TV
-accessory exists for selecting presets. Unverified or unavailable monitor state
-is reported as unavailable rather than confirmed.
+channel must survive the selected layout when using native DDC. While ESP32 is active,
+C3 verifies the monitor operation and the Mac reports its receipt. The optional
+Mac TV exposes the first 98 presets as inputs. The Scenes bridge can expose
+all 100 presets as switches.
 
 HomeKit source and tests live in `homekit/`. To verify them with supported Node:
 

@@ -1,0 +1,3 @@
+dependencies:
+  espressif/esp_matter: "1.5.1"
+  espressif/mdns: "^1.4.3"

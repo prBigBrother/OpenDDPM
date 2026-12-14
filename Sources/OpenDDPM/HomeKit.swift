@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 import Combine
+import CoreImage
 
 @MainActor
 final class HomeKitManager: ObservableObject {
@@ -18,6 +19,7 @@ final class HomeKitManager: ObservableObject {
     @Published var running = false
     @Published var televisionImage: NSImage?
     @Published var scenesImage: NSImage?
+    private var pairingFileDates: [Date?] = []
     private var timer: Timer?
     private let directory = ControlPaths.directory.appendingPathComponent("homekit")
     init() {
@@ -34,6 +36,10 @@ final class HomeKitManager: ObservableObject {
         if !working && setupError == nil {
             message = connected ? "Ready for Apple Home" : running ? "Waiting for OpenDDPM" : enabled ? "Apple Home needs attention" : "Apple Home is off"
         }
+        let dates = ["pairing.json", "television.png", "scenes.png"].map {
+            try? directory.appendingPathComponent($0).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        guard dates != pairingFileDates else { return }
         if let data = try? Data(contentsOf: directory.appendingPathComponent("pairing.json")), let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             pin = row["pin"] as? String ?? ""
             televisionPaired = row["televisionPaired"] as? Bool ?? false
@@ -41,7 +47,9 @@ final class HomeKitManager: ObservableObject {
             scenesEnabled = row["scenesEnabled"] as? Bool ?? true
             televisionImage = NSImage(contentsOf: directory.appendingPathComponent("television.png"))
             scenesImage = NSImage(contentsOf: directory.appendingPathComponent("scenes.png"))
+            if dates[1] == nil || televisionImage != nil, dates[2] == nil || scenesImage != nil { pairingFileDates = dates }
         } else {
+            pairingFileDates = dates[0] == nil ? dates : []
             pin = ""; televisionPaired = false; scenesPaired = false
             televisionImage = nil; scenesImage = nil
         }
@@ -109,6 +117,24 @@ struct AutomationSettingsView: View {
     }
 
     var body: some View {
+        if store.preferredController != nil {
+            Form {
+                Section("ESP32 · Apple Home") {
+                    Text(store.usingMacFallback
+                         ? "This Mac is controlling the monitor. The ESP32 accessory needs its controller back online to work in Apple Home."
+                         : "Monitor and its preset input list connect directly from ESP32. This Mac can be asleep or disconnected.")
+                    #if !OPENDDPM_NO_ESP32_SETTINGS
+                    Button("Open ESP32 settings") { store.selectedPage = "esp32" }
+                    #endif
+                }
+                if homekit.enabled || homekit.running {
+                    Section("Previous Mac connection") {
+                        Text("The earlier Mac-based Home connection is still configured. The ESP32 monitor has its own pairing.").font(.caption).foregroundStyle(.secondary)
+                        Button("Disconnect Mac connection") { homekit.perform("stop") }.disabled(homekit.working)
+                    }
+                }
+            }.formStyle(.grouped)
+        } else {
         Form {
             Section("Connection") {
                 HStack(spacing: 14) {
@@ -194,6 +220,7 @@ struct AutomationSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear { homekit.reload() }
+        }
     }
 
     private var pairingCode: some View {
@@ -226,6 +253,46 @@ struct AutomationSettingsView: View {
         }
     }
 }
+
+#if !OPENDDPM_NO_ESP32_SETTINGS
+struct ESP32HomePairingView: View {
+    @ObservedObject var store: AppStore
+    @ViewState private var loading = false
+    @ViewState private var info: ESP32MonitorTransport.HomePairingInfo?
+    @ViewState private var failure: String?
+    var body: some View {
+        Button(loading ? "Preparing pairing code…" : "Add ESP32 monitor to Apple Home") {
+            guard let settings = store.activeESP32Monitor else { return }
+            loading = true; failure = nil
+            Task {
+                do { info = try await Task.detached { try ESP32MonitorTransport(configuration: settings).openHomePairing() }.value }
+                catch { failure = error.localizedDescription }
+                loading = false
+            }
+        }.disabled(loading || store.activeESP32Monitor == nil).accessibilityIdentifier("esp32-home-pairing")
+        if let info {
+            if info.homeProtocol == "homekit" {
+                Text(info.paired == true ? "Monitor is already paired. Use Home to share access." : "In Home, choose + → Add Accessory and scan this code. Presets appear in Monitor’s input list.").font(.caption)
+            } else {
+                Text("This controller uses earlier firmware with separate preset accessories. Update to the HomeKit monitor firmware to show presets in one monitor’s input list.").font(.caption)
+            }
+            if let image = qrImage(info.qrCode) {
+                Image(nsImage: image).resizable().interpolation(.none).scaledToFit().frame(width: 190, height: 190)
+                    .padding(16).background(Color.white).privacySensitive().accessibilityLabel("Apple Home setup QR code")
+            }
+            LabeledContent(info.homeProtocol == "homekit" ? "HomeKit setup code" : "Accessory setup code", value: info.manualCode).privacySensitive().textSelection(.enabled)
+        }
+        if let failure { StatusBanner(message: failure, isError: true) }
+    }
+    private func qrImage(_ payload: String) -> NSImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(payload.utf8), forKey: "inputMessage"); filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+        let representation = NSCIImageRep(ciImage: output), image = NSImage(size: output.extent.size)
+        image.addRepresentation(representation); return image
+    }
+}
+#endif
 
 struct ShortcutSetupView: View {
     let preset: DisplayPreset

@@ -40,6 +40,8 @@ test('TV inputs and scene switches dispatch complete presets through the shared 
   assert.equal(calls[calls.length - 1], 'power:on');
   controller.acceptStatus({ configured: true, busy: true, state: { observedAt: null, verifiedPresetID: 'safe' } });
   await assert.rejects(controller.tv.getCharacteristic(C.ActiveIdentifier).handleGetRequest());
+  controller.acceptStatus({ configured: true, power: 'unknown', isPoweredOn: null, state: { observedAt: new Date().toISOString(), phase: 'verified', monitor: { power: null } } });
+  await assert.rejects(controller.tv.getCharacteristic(C.Active).handleGetRequest());
   controller.clearStatus();
   await assert.rejects(controller.tv.getCharacteristic(C.Active).handleGetRequest());
 });
@@ -59,4 +61,29 @@ test('API client authenticates locally and preserves request IDs', async () => {
     await fs.writeFile(file, JSON.stringify({ port: server.address().port, token: 'test-token' }));
     assert.deepEqual(await new OpenDDPMClient(file).apply('safe'), { requestID: 'request-1' });
   } finally { await new Promise(resolve => server.close(resolve)); await fs.rm(directory, { recursive: true }); }
+});
+
+test('the Mac TV and scenes stay usable through the 100-preset limit', () => {
+  for (const count of [90, 91, 98, 100]) {
+    const rows = Array.from({ length: count }, (_, i) => ({ id: String(i), name: 'Preset ' + i }));
+    const controller = buildAccessories(rows, { seed: 'limits' }, {});
+    assert.equal(controller.television.services.length, Math.min(count, 98) + 2);
+    assert.equal(controller.switches.length, count);
+  }
+  assert.throws(() => buildAccessories(Array(101).fill({}), { seed: 'overflow' }, {}));
+});
+
+test('input selection waits for the verified power receipt', async () => {
+  const client = new OpenDDPMClient('');
+  const calls = [];
+  client.call = async (method, endpoint) => {
+    calls.push(endpoint);
+    if (endpoint === '/power') return { requestID: 'power-id' };
+    if (endpoint === '/apply') return {};
+    return { id: 'power-id', phase: calls.length === 2 ? 'applying' : 'verified' };
+  };
+  const bridge = buildAccessories([{ id: 'desk', name: 'Desk' }], { seed: 'power' }, client);
+  bridge.acceptStatus({ configured: true, isPoweredOn: false, state: { phase: 'verified', observedAt: new Date().toISOString() } });
+  await bridge.tv.getCharacteristic(C.ActiveIdentifier).handleSetRequest(bridge.identifiers.desk);
+  assert.deepEqual(calls, ['/power', '/requests/power-id', '/requests/power-id', '/apply']);
 });

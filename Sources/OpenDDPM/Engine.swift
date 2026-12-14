@@ -1,8 +1,34 @@
 import Foundation
 import Darwin
 
+struct RemotePresetResult { var wakeWarning: String? = nil; var monitor: MonitorStatus? = nil }
+
+struct MonitorObservation {
+    var status: MonitorStatus
+    var observedAt: Date
+    var inputEpoch: UInt32
+    var quiet: Bool
+    var localMonitor: ConnectedMonitor?
+}
+
+enum BackgroundMonitorError: LocalizedError {
+    case quiet
+    var errorDescription: String? { "Silent HDMI is active. Background monitor readings are paused." }
+}
+
 protocol MonitorTransport {
+    func observation(serial: String) async throws -> MonitorObservation?
+    var independentOfVideo: Bool { get }
+    func applyPreset(_ preset: DisplayPreset, serial: String, request: UUID, timeout: TimeInterval, isCurrent: @escaping @Sendable () async -> Bool) async throws -> RemotePresetResult?
+    func setPower(_ on: Bool, serial: String, request: UUID, timeout: TimeInterval) async throws -> RemotePresetResult?
     func run(_ arguments: [String], timeout: TimeInterval) throws -> String
+}
+
+extension MonitorTransport {
+    func observation(serial: String) async throws -> MonitorObservation? { nil }
+    var independentOfVideo: Bool { false }
+    func applyPreset(_ preset: DisplayPreset, serial: String, request: UUID, timeout: TimeInterval, isCurrent: @escaping @Sendable () async -> Bool) async throws -> RemotePresetResult? { nil }
+    func setPower(_ on: Bool, serial: String, request: UUID, timeout: TimeInterval) async throws -> RemotePresetResult? { nil }
 }
 
 struct HelperRunner: MonitorTransport {
@@ -72,24 +98,39 @@ enum ApplyResult {
 }
 
 protocol MonitorControlling: Actor {
+    func observation(serial: String) async throws -> MonitorObservation?
+    nonisolated var completesPresetWithoutMacSession: Bool { get }
     func discover() async throws -> [ConnectedMonitor]
     func status(serial: String) async throws -> MonitorStatus
+    func controllerWakeWarning() async -> String?
     func setPower(_ on: Bool, serial: String) async throws
     func apply(_ preset: DisplayPreset, configuration: AppConfiguration, request: UUID,
                isCurrent: @escaping @Sendable () async -> Bool,
+               willWrite: @escaping @Sendable () async -> Bool,
                progress: @escaping @Sendable (String) async -> Void) async throws -> ApplyResult
 }
 
+extension MonitorControlling {
+    func observation(serial: String) async throws -> MonitorObservation? { nil }
+    nonisolated var completesPresetWithoutMacSession: Bool { false }
+    func controllerWakeWarning() async -> String? { nil }
+}
+
 actor MonitorEngine: MonitorControlling {
+    nonisolated let completesPresetWithoutMacSession: Bool
+    func observation(serial: String) async throws -> MonitorObservation? { try await transport.observation(serial: serial) }
+    private var lastControllerWakeWarning: String?
+    func controllerWakeWarning() async -> String? { lastControllerWakeWarning }
     private var nativeBrightnessBinding: (serial: String, displayID: UInt32)?
     private let nativeBrightness: NativeBrightnessControlling
     private let transport: MonitorTransport
     private let timing: EngineTiming
     private let journal: TransitionJournal
     private var requestID: UUID?
-    init(helper: URL) { nativeBrightness = NativeBrightnessBridge(); transport = HelperRunner(executable: helper); timing = EngineTiming(); journal = .standard }
+    init(helper: URL) { completesPresetWithoutMacSession = false; nativeBrightness = NativeBrightnessBridge(); transport = HelperRunner(executable: helper); timing = EngineTiming(); journal = .standard }
     init(transport: MonitorTransport, timing: EngineTiming, journal: TransitionJournal, nativeBrightness: NativeBrightnessControlling = NativeBrightnessBridge()) {
         self.nativeBrightness = nativeBrightness
+        completesPresetWithoutMacSession = transport.independentOfVideo
         self.transport = transport; self.timing = timing; self.journal = journal
     }
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -97,7 +138,8 @@ actor MonitorEngine: MonitorControlling {
         guard now < deadline else { throw ControlError.message("Monitor operation reached its time limit. Retry verification or choose a preset.") }
         let start = now
         do {
-            let value = try transport.run(args, timeout: min(timing.command, deadline - now))
+            let powerWrite = args.count >= 3 && args[0] == "write" && args[2].lowercased() == "0xd6"
+            let value = try transport.run(args, timeout: min(powerWrite ? max(5, timing.command) : timing.command, deadline - now))
             journal.record("io", request: requestID, fields: ["operation": args[0], "arguments": Array(args.dropFirst()), "result": value, "ms": Int((now - start) * 1000)])
             return value
         } catch {
@@ -109,8 +151,9 @@ actor MonitorEngine: MonitorControlling {
         let interval = min(delay, max(0, deadline - now))
         if interval > 0 { try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000)) }
     }
-    private func readOnce(_ register: Int, serial: String, deadline: TimeInterval) throws -> Int {
-        let text = try command(["read", serial, String(format: "0x%02X", register)], deadline: deadline)
+    private func readOnce(_ register: Int, serial: String, deadline: TimeInterval, background: Bool = false) throws -> Int {
+        let operation = background && transport.independentOfVideo ? "background_read" : "read"
+        let text = try command([operation, serial, String(format: "0x%02X", register)], deadline: deadline)
         guard let value = Int(text), RegisterValue.isValid(value, register: register) else {
             throw ControlError.message("Monitor is reconnecting; invalid response for \(String(format: "0x%02X", register)): \(text)")
         }
@@ -124,17 +167,30 @@ actor MonitorEngine: MonitorControlling {
         guard mode == (try readOnce(0xe9, serial: serial, deadline: deadline) & 0xff), let main = VideoInput(code: source & 0xff) else {
             throw ControlError.message("Monitor layout changed while reading its state.")
         }
-        let power = (try? readOnce(0xd6, serial: serial, deadline: deadline)) ?? 1
-        return MonitorStatus(mode: mode, main: main, secondary: secondary, localInput: VideoInput(code: source >> 8 & 0xff), power: power & 0xff)
+        let power = try? readOnce(0xd6, serial: serial, deadline: deadline)
+        return MonitorStatus(mode: mode, main: main, secondary: secondary, localInput: transport.independentOfVideo ? nil : VideoInput(code: source >> 8 & 0xff), power: power.map { $0 & 0xff })
     }
     func setPower(_ on: Bool, serial: String) async throws {
-        let deadline = now + timing.command
+        if let result = try await transport.setPower(on, serial: serial, request: UUID(), timeout: 45) {
+            lastControllerWakeWarning = result.wakeWarning
+            journal.record("power-verified", fields: ["serial": serial, "power": on ? 1 : 4])
+            return
+        }
+        let deadline = now + max(5, timing.command)
         let code = on ? 1 : 4
-        _ = try command(["write", serial, "0xD6", String(format: "0x%02X", code)], deadline: deadline)
-        journal.record("power-write", fields: ["serial": serial, "power": code])
+        // SET can reach the display even when its transport acknowledgement is lost.
+        _ = try? command(["write", serial, "0xD6", String(format: "0x%02X", code)], deadline: deadline)
+        var verified = false
+        while now < deadline {
+            if let value = try? readOnce(0xd6, serial: serial, deadline: deadline), value == code { verified = true; break }
+            try await pause(timing.poll, deadline: deadline)
+        }
+        guard verified else { throw ControlError.message("Power command sent, but monitor power was not verified. Refresh its state.") }
+        journal.record("power-verified", fields: ["serial": serial, "power": code])
     }
     // Picture operations stay on the same actor as input/layout commands.
     private func nativeBrightnessTarget(serial: String, displayID: UInt32?) throws -> UInt32? {
+        guard !transport.independentOfVideo else { return nil }
         guard let displayID, nativeBrightness.supports(displayID) else { return nil }
         // CG IDs can be reused on reconnection. Revalidate against the same serial
         // immediately before native access, rather than touching another display.
@@ -148,17 +204,18 @@ actor MonitorEngine: MonitorControlling {
     /// Read-only sampling for visible controls. Identity was established by a
     /// serial-bound discovery; this path performs no helper/DDC transactions.
     func sampleNativeBrightness(serial: String, displayID: UInt32) throws -> Double? {
+        guard !transport.independentOfVideo else { return nil }
         guard let binding = nativeBrightnessBinding, binding.serial == serial,
               binding.displayID == displayID, nativeBrightness.supports(displayID) else { return nil }
         return try nativeBrightness.readPrecise(displayID)
     }
-    func readPicture(_ register: Int, serial: String, displayID: UInt32? = nil) throws -> Int {
+    func readPicture(_ register: Int, serial: String, displayID: UInt32? = nil, background: Bool = false) throws -> Int {
         if register == 0x10, let target = try nativeBrightnessTarget(serial: serial, displayID: displayID) {
             let value = try nativeBrightness.read(target)
             journal.record("native-brightness-read", fields: ["serial": serial, "displayID": target, "value": value])
             return value
         }
-        let value = try readOnce(register, serial: serial, deadline: now + timing.command)
+        let value = try readOnce(register, serial: serial, deadline: now + timing.command, background: background)
         return register == 0xE2 ? value & 0xff : value
     }
     /// Send a keyboard target promptly. The controls worker verifies the final
@@ -215,6 +272,7 @@ actor MonitorEngine: MonitorControlling {
                 last = "Monitor returned \(actual) after requesting \(expected)."
                 if confirmations >= 2 { return register == 0xE2 ? value : actual }
             } catch {
+                confirmations = 0
                 // Secondary PBP inputs can temporarily stop replying after a
                 // successful write. Retry reads only; never resend the write.
                 last = error.localizedDescription
@@ -238,13 +296,22 @@ actor MonitorEngine: MonitorControlling {
         }
         throw ControlError.message("Could not read monitor before the time limit: \(last.localizedDescription)")
     }
-    private func waitFor(_ action: RegisterWrite, serial: String, deadline: TimeInterval, isCurrent: @escaping @Sendable () async -> Bool) async throws {
+    // The coordinator bounds lock time separately. Charge DDC work and settling
+    // against the transition deadline, but not time suspended awaiting unlock.
+    private func permitted(_ check: @Sendable () async -> Bool, deadline: inout TimeInterval) async -> Bool {
+        let start = now
+        let ready = await check()
+        deadline += now - start
+        return ready
+    }
+    private func waitFor(_ action: RegisterWrite, serial: String, deadline: inout TimeInterval, isCurrent: @escaping @Sendable () async -> Bool) async throws {
         var confirmations = 0
         var last = "Monitor unavailable"
         while now < deadline {
+            guard await permitted(isCurrent, deadline: &deadline) else { return }
             do {
                 let actual = try readOnce(action.register, serial: serial, deadline: deadline) & 0xff
-                if !(await isCurrent()) { return }
+                if !(await permitted(isCurrent, deadline: &deadline)) { return }
                 confirmations = actual == action.value ? confirmations + 1 : 0
                 last = String(format: "register 0x%02X is 0x%02X, expected 0x%02X", action.register, actual, action.value)
                 if confirmations >= 2 { return }
@@ -255,12 +322,22 @@ actor MonitorEngine: MonitorControlling {
     }
     func apply(_ preset: DisplayPreset, configuration: AppConfiguration, request: UUID,
                isCurrent: @escaping @Sendable () async -> Bool,
+               willWrite: @escaping @Sendable () async -> Bool = { true },
                progress: @escaping @Sendable (String) async -> Void) async throws -> ApplyResult {
         guard configuration.inputConfirmed, !configuration.monitorSerial.isEmpty else { throw ControlError.message("Select your monitor and confirm this Mac's input first.") }
+        lastControllerWakeWarning = nil
         try preset.validate()
         if configuration.keepLocalVisible && !preset.includes(configuration.localInput) { throw ControlError.message("This preset would hide this Mac.") }
         requestID = request; defer { requestID = nil }
-        let start = now, deadline = start + timing.transition, serial = configuration.monitorSerial
+        let start = now, serial = configuration.monitorSerial
+        var deadline = start + timing.transition
+        if let remote = try await transport.applyPreset(preset, serial: serial, request: request, timeout: min(16, deadline - now), isCurrent: isCurrent) {
+            lastControllerWakeWarning = remote.wakeWarning
+            guard await isCurrent() else { return .superseded }
+            guard let after = remote.monitor else { throw ControlError.message("ESP32 did not return its verified monitor state. Update the controller firmware.") }
+            journal.record("readback", request: request, fields: ["state": after.description, "controller": "esp32", "ms": Int((now - start) * 1000)])
+            return .verified(after)
+        }
         await progress("Reading current layout and inputs")
         let before = try await readStatus(serial: serial, deadline: deadline)
         guard await isCurrent() else { return .superseded }
@@ -272,34 +349,40 @@ actor MonitorEngine: MonitorControlling {
         }
         if before.matches(preset) && before.power != 4 { return .verified(before) }
         for (index, action) in actions.enumerated() {
-            guard await isCurrent() else { return .superseded }
-            await progress("\(index + 1)/\(actions.count) · \(action.label)")
-            // An I/O error can be ambiguous. Read back before retrying a write.
-            var sent = false
-            var lastError: Error = ControlError.message("Monitor unavailable.")
-            while now < deadline && !sent {
-                guard await isCurrent() else { return .superseded }
-                do {
-                    _ = try command(["write", serial, String(format: "0x%02X", action.register), String(format: "0x%02X", action.value)], deadline: deadline)
-                    sent = true
-                } catch {
-                    lastError = error
-                    if let value = try? readOnce(action.register, serial: serial, deadline: deadline), value & 0xff == action.value { sent = true }
-                    else { try await pause(timing.poll, deadline: deadline) }
+            guard await permitted(isCurrent, deadline: &deadline) else { return .superseded }
+            // Entering split mode can restore the Dell's previous secondary
+            // input, which was invisible in the full-screen snapshot.
+            if index > 0, actions[index - 1].register == 0xe9, action.register == 0xe8,
+               let secondary = try? readOnce(0xe8, serial: serial, deadline: deadline),
+               secondary & 0xff == action.value {
+                guard await permitted(isCurrent, deadline: &deadline) else { return .superseded }
+                if let confirmed = try? readOnce(0xe8, serial: serial, deadline: deadline),
+                   confirmed & 0xff == action.value {
+                    journal.record("secondary-already-set", request: request, fields: ["input": action.value])
+                    continue
                 }
             }
-            guard sent else { throw ControlError.message("Write did not complete before the time limit: \(lastError.localizedDescription)") }
+            await progress("\(index + 1)/\(actions.count) · \(action.label)")
+            guard await permitted(willWrite, deadline: &deadline) else { return .superseded }
+            // Submission can fail after the monitor receives SET. Only retry reads.
+            do {
+                _ = try command(["write", serial, String(format: "0x%02X", action.register), String(format: "0x%02X", action.value)], deadline: deadline)
+            } catch {
+                try await waitFor(action, serial: serial, deadline: &deadline, isCurrent: isCurrent)
+                guard await permitted(isCurrent, deadline: &deadline) else { return .superseded }
+                continue
+            }
             // The final visibility-removing write cannot be verified on the video transport.
-            if index == actions.count - 1 && !preset.includes(configuration.localInput) { return .unverified }
+            if index == actions.count - 1 && !preset.includes(configuration.localInput) && !transport.independentOfVideo { return .unverified }
             try await pause(timing.initialSettle, deadline: deadline)
-            try await waitFor(action, serial: serial, deadline: deadline, isCurrent: isCurrent)
-            guard await isCurrent() else { return .superseded }
+            try await waitFor(action, serial: serial, deadline: &deadline, isCurrent: isCurrent)
+            guard await permitted(isCurrent, deadline: &deadline) else { return .superseded }
         }
         await progress("Verifying layout and inputs")
         var last: MonitorStatus?
         var confirmations = 0
         while now < deadline {
-            guard await isCurrent() else { return .superseded }
+            guard await permitted(isCurrent, deadline: &deadline) else { return .superseded }
             do {
                 let after = try statusOnce(serial: serial, deadline: deadline)
                 last = after

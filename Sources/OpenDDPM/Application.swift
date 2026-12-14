@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import Combine
 
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -8,11 +7,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     var statusItem: NSStatusItem!
     var window: NSWindow?
     var quickPopover: NSPopover?
-    var contextMenu: NSMenu?
     var controlServer: LocalControlServer?
-    var subscriptions = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyStoredAppearance()
         NSApp.setActivationPolicy(.accessory)
         let server = LocalControlServer(store: store)
         do { try server.start(); controlServer = server }
@@ -32,6 +30,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
         fileEntry.submenu = fileMenu; mainMenu.addItem(fileEntry)
+        let editEntry = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editEntry.submenu = editMenu
+        mainMenu.addItem(editEntry)
         NSApp.mainMenu = mainMenu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "OpenDDPM")
@@ -42,44 +51,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        store.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.updateMenu() } }.store(in: &subscriptions)
-        updateMenu()
         if CommandLine.arguments.contains("--show-menu") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showPresetsMenu() }
         }
         if !store.configured || CommandLine.arguments.contains("--show-window") { showWindow() }
-        store.refresh()
-    }
-    func updateMenu() {
-        let menu = NSMenu()
-        let heading = NSMenuItem(title: "OpenDDPM", action: nil, keyEquivalent: ""); heading.isEnabled = false; menu.addItem(heading)
-        let state = NSMenuItem(title: store.busy ? store.progress : (store.status?.description ?? (store.configured ? "Refresh monitor status…" : "Configure monitor & inputs…")), action: nil, keyEquivalent: ""); state.isEnabled = false; menu.addItem(state)
-        menu.addItem(.separator())
-        for preset in store.configuration.presets {
-            let hidden = store.configuration.keepLocalVisible && !preset.includes(store.configuration.localInput)
-            let item = NSMenuItem(title: preset.name + "  ·  " + preset.detail + (preset.shortcut.map { "  \($0.display)" } ?? "") + (hidden ? "  🔒" : ""), action: #selector(applyPreset(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = preset.id.uuidString
-            item.isEnabled = !hidden && store.configured
-            if store.lastPresetID == preset.id { item.state = .on }
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        let powerTitle = store.isPoweredOn ? "Turn monitor off (Standby)" : "Turn monitor on"
-        let powerItem = NSMenuItem(title: powerTitle, action: #selector(togglePower), keyEquivalent: "")
-        powerItem.target = self; powerItem.isEnabled = store.configured && !store.busy; menu.addItem(powerItem)
-        let refresh = NSMenuItem(title: "Refresh monitor status", action: #selector(refreshStatus), keyEquivalent: "r"); refresh.target = self; refresh.isEnabled = !store.busy; menu.addItem(refresh)
-        let settings = NSMenuItem(title: "Configure OpenDDPM…", action: #selector(showWindow), keyEquivalent: ","); settings.target = self; menu.addItem(settings)
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit OpenDDPM", action: #selector(quit), keyEquivalent: "q"); quit.target = self; quit.isEnabled = !store.busy; menu.addItem(quit)
-        menu.autoenablesItems = false
-        contextMenu = menu
-    }
-    @objc func applyPreset(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let preset = store.configuration.presets.first(where: { $0.id.uuidString == id }) else { return }
-        store.apply(preset)
-    }
-    @objc func togglePower() {
-        store.togglePower()
+        store.refresh(quietly: store.configured)
     }
     @objc func statusClicked() {
         if quickPopover?.isShown == true { quickPopover?.performClose(nil); return }
@@ -87,20 +63,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if quickPopover == nil {
             let popover = NSPopover()
             popover.behavior = .transient
-            let host = NSHostingController(rootView: QuickMonitorView(store: store, controls: store.monitorControls))
+            let host = NSHostingController(rootView: QuickMonitorView(store: store, controls: store.monitorControls,
+                resize: { [weak self] expanded in self?.resizeQuickPopover(expanded: expanded) }))
             // Size before attachment. Otherwise SwiftUI can grow a zero-sized
             // popover around its initial origin and push its top above the bar.
             host.sizingOptions = []
             popover.contentViewController = host
             quickPopover = popover
         }
-        if let popover = quickPopover, let host = popover.contentViewController as? NSHostingController<QuickMonitorView> {
-            let availableHeight = max(1, (button.window?.screen?.visibleFrame.height ?? 800) - 16)
-            let measured = host.sizeThatFits(in: NSSize(width: 310, height: availableHeight))
-            let size = NSSize(width: 310, height: min(max(1, measured.height), availableHeight))
-            host.preferredContentSize = size
-            host.view.setFrameSize(size)
-            popover.contentSize = size
+        if let popover = quickPopover, popover.contentViewController is NSHostingController<QuickMonitorView> {
+            resizeQuickPopover(expanded: false)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         // A popover must not select its first preset just because it opened.
@@ -110,6 +82,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    private func resizeQuickPopover(expanded: Bool) {
+        guard let button = statusItem.button, let popover = quickPopover,
+              let host = popover.contentViewController as? NSHostingController<QuickMonitorView> else { return }
+        let availableHeight = max(1, (button.window?.screen?.visibleFrame.height ?? 800) - 16)
+        let height = QuickMonitorView.height(count: store.configuration.presets.count, expanded: expanded, configured: store.configured)
+        let size = NSSize(width: QuickMonitorView.width, height: min(height, availableHeight))
+        host.preferredContentSize = size
+        if !popover.isShown { host.view.setFrameSize(size) }
+        popover.contentSize = size
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme == "openddpm" {
             if url.host == "previous" { store.previous() }
@@ -117,7 +100,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                     let preset = store.configuration.presets.first(where: { $0.id.uuidString.lowercased() == id.lowercased() }) { store.apply(preset) }
         }
     }
-    @objc func refreshStatus() { store.refresh() }
     @objc func showPresetsMenu() { statusClicked() }
 
     @objc func showWindow() {
@@ -136,7 +118,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        let opening = window?.isVisible == false
         window?.makeKeyAndOrderFront(nil)
+        // Opening settings should not put keyboard focus on the first sidebar button.
+        if opening { window?.makeFirstResponder(nil) }
     }
     private func applyStoredAppearance() {
         let rawValue = UserDefaults.standard.string(forKey: "OpenDDPM.appearance") ?? AppAppearance.system.rawValue

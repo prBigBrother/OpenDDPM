@@ -1,17 +1,12 @@
 # OpenDDPM icon
 
-`logo.png` was generated with the built-in image generation tool for this project.
-The build converts this source into the macOS icon sizes and AppIcon.icns.
+The built-in OpenAI image generation tool created [logo.png](logo.png).
+The README and light appearance use this transparent PNG. The build
+script also packages it as AppIcon.icns for Finder and the Dock.
+In dark mode, the setup view uses the SwiftUI `AppMark` in
+`Sources/OpenDDPM/Views.swift` to draw the split monitor without a white tile.
+The menu bar uses the monochrome rectangle.split.2x1 system symbol.
 
-Prompt:
+## Generation prompt
 
-> Create a polished macOS app icon for OpenDDPM, an open-source ultrawide monitor
-> input and split-layout switcher. Single centered rounded-square icon, dark
-> midnight navy background, stylized ultrawide monitor outline with two luminous
-> panes split 75/25, electric cyan left pane and soft violet right pane, a small
-> elegant crossing-arrow motif integrated beneath the panes suggesting input
-> switching. Crisp geometric forms with restrained soft dimensional lighting,
-> excellent silhouette legibility at 32px, premium independent Mac utility
-> aesthetic. No letters, no text, no Dell logo, no watermark. Square composition,
-> icon fills most of the image, plain surrounding transparent canvas. Return a
-> single icon, not a presentation board.
+Create one polished, restrained native macOS application icon for OpenDDPM, a split-display utility. Square canvas, genuine transparency outside a single centered soft white porcelain macOS rounded-square tile with a subtle cool silver edge, about 82% of canvas width and height with even transparent padding. On the tile one bold, immediately recognizable, perfectly front-facing desktop monitor pictogram. A straight wide landscape rectangle with modestly rounded corners and a strong midnight navy bezel, short navy stem and simple foot. Its screen is filled by exactly two clean solid luminous panes, the wider left pane rich azure blue, the smaller right pane fresh turquoise mint. Separate them with a single crisp vertical navy divider at 62 percent. The entire monitor is about 77% of the white tile width and optically centered. Precise friendly geometric silhouette, subtle physical depth with a small contact shadow under the glyph, matte and almost flat. Legible even at 16 pixels. No arrows, no text, no letters, no cables, no curves in the screen, no reflections or shine, no patterns, no wallpapers, no neon glow, no perspective, no other elements. Standalone production app icon, not a mockup.

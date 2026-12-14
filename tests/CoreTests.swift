@@ -11,6 +11,32 @@ struct CoreTests {
         do { try block(); check(false, message) } catch { check(true, message) }
     }
     static func main() throws {
+        var localSettings = AppConfiguration()
+        localSettings.monitorSerial = "PRIVATE"
+        localSettings.esp32Monitor = ESP32MonitorConfiguration()
+        localSettings.esp32PresetRevision = 5
+        localSettings.esp32PresetPending = true
+        localSettings.wakeup = WakeConfiguration(inputs: ["dp": "AA:BB"])
+        localSettings.presets[0].shortcut = PresetShortcut(keyCode: 18, modifiers: PresetShortcut.option, keyLabel: "1")
+        let exported = localSettings.presetExport
+        try exported.validate()
+        check(exported.presets == localSettings.presets, "Exports preserve IDs, order and local shortcuts")
+        check(exported.wakeup == nil && exported.monitorSerial.isEmpty && exported.esp32Monitor == nil &&
+              exported.esp32PresetRevision == nil && exported.esp32PresetPending == nil, "Exports omit device and sync data")
+        let original = exported.presets[0]
+        var edited = original
+        edited.name = "Renamed"
+        var updated = try exported.replacingPreset(edited, original: original)
+        check(updated.presets.first == edited, "Edit keeps position and hotkey")
+        expectError("A stale edit cannot overwrite a remote update") {
+            _ = try updated.replacingPreset(edited, original: original)
+        }
+        updated.presets.removeFirst()
+        expectError("A stale edit cannot recreate a deleted preset") {
+            _ = try updated.replacingPreset(edited, original: original)
+        }
+        let appended = try updated.replacingPreset(edited, original: nil)
+        check(appended.presets.last == edited, "A new draft can be appended")
         let fixtures = """
         [
         {"serial":"DEMO01","name":"DELL U4025QW","model":"DELL U4025QW"},
@@ -91,6 +117,18 @@ struct CoreTests {
         expectError("Duplicate preset identifiers rejected") { try configuration.validate() }
         configuration.schemaVersion = 10
         expectError("Unknown config schema rejected") { try configuration.validate() }
+        var named = configuration.presets[0]
+        named.name = String(repeating: "é", count: 128)
+        try named.validateForEditing()
+        for text in [named.name + "a", "Invalid\nname"] {
+            named.name = text
+            do { try named.validateForEditing(); fatalError("Invalid edited preset name accepted") } catch {}
+        }
+        var atLimit = loaded
+        atLimit.presets = (0..<100).map { index in var row = configuration.presets[0]; row.id = UUID(); row.name = String(index); row.shortcut = nil; return row }
+        try atLimit.validate()
+        var extra = atLimit.presets[0]; extra.id = UUID(); atLimit.presets.append(extra)
+        do { try atLimit.validate(); fatalError("101st preset accepted") } catch {}
         check(VideoInput(code: 0x19) == .thunderbolt && VideoInput(code: 0x0f) == .dp, "Input register mappings")
         check(SplitLayout.largeLeft.code == 0x2a && SplitLayout.equal.code == 0x24, "U4025QW layout register mappings")
         check(!RegisterValue.isValid(65535, register: 0xe8), "Transient invalid secondary input must be retried")

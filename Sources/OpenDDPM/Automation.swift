@@ -56,35 +56,29 @@ final class LocalControlServer {
         do {
             switch (request.method, request.path) {
             case ("GET", "/status"):
-                let isPoweredOn = store.status?.isPoweredOn ?? true
+                let power = store.coordinator.currentPower()
+                let isPoweredOn: Any = power.map { $0 == 1 } as Any? ?? NSNull()
+                var state = store.transition
+                if state.observedLayout != nil {
+                    state.verifiedPresetID = store.matchingPreset?.id
+                }
                 return (200, [
-                    "state": try object(store.transition),
+                    "state": try object(state),
                     "busy": store.busy,
                     "configured": store.configured,
+                    "transport": store.activeESP32Monitor == nil ? "local-ddc" : "esp32",
+                    "fallback": store.usingMacFallback,
                     "journalError": TransitionJournal.standard.lastError as Any? ?? NSNull(),
-                    "power": isPoweredOn ? "on" : "standby",
+                    "power": power.map { $0 == 1 ? "on" : "standby" } ?? "unknown",
                     "isPoweredOn": isPoweredOn
                 ])
             case ("GET", "/power"):
-                let isPoweredOn = store.status?.isPoweredOn ?? true
-                return (200, ["power": isPoweredOn ? "on" : "standby", "isPoweredOn": isPoweredOn])
+                let power = store.coordinator.currentPower()
+                let isPoweredOn: Any = power.map { $0 == 1 } as Any? ?? NSNull()
+                return (200, ["power": power.map { $0 == 1 ? "on" : "standby" } ?? "unknown", "isPoweredOn": isPoweredOn])
             case ("POST", "/power"):
-                guard let body = try JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
-                    return (400, ["error": "Expected a JSON object."])
-                }
-                let on: Bool
-                if let active = body["active"] as? Bool {
-                    on = active
-                } else if let power = body["power"] as? String {
-                    on = (power.lowercased() == "on" || power.lowercased() == "active" || power == "1")
-                } else if let powerInt = body["power"] as? Int {
-                    on = (powerInt == 1)
-                } else {
-                    return (400, ["error": "Expected active (bool) or power ('on'/'standby')."])
-                }
-                guard store.configured else { return (400, ["error": "Monitor not configured."]) }
-                store.setPower(on)
-                return (200, ["accepted": true, "power": on ? "on" : "standby", "isPoweredOn": on])
+                let on = try request.powerIntent()
+                return (202, ["requestID": try store.requestPower(on).uuidString])
             case ("GET", "/presets"):
                 return (200, store.configuration.presets.map { preset -> [String: Any] in
                     ["id": preset.id.uuidString, "name": preset.name, "detail": preset.detail, "layout": preset.layout.rawValue, "main": preset.main.rawValue, "secondary": preset.secondary.rawValue, "blocked": store.configuration.keepLocalVisible && !preset.includes(store.configuration.localInput)]

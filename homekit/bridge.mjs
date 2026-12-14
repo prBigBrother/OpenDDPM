@@ -24,7 +24,20 @@ export class OpenDDPMClient {
   apply(preset) { return this.call('POST', '/apply', { preset }); }
   previous() { return this.call('POST', '/previous'); }
   refresh() { return this.call('POST', '/refresh', { quiet: true }); }
-  setPower(on) { return this.call('POST', '/power', { active: on }); }
+  async setPower(on, waitForConfirmation = false) {
+    const { requestID } = await this.call('POST', '/power', { active: on });
+    if (!requestID) throw new Error('Update OpenDDPM to confirm monitor power.');
+    if (!waitForConfirmation) return;
+    const deadline = Date.now() + 50000;
+    while (Date.now() < deadline) {
+      const receipt = await this.call('GET', '/requests/' + encodeURIComponent(requestID));
+      if (receipt.id?.toLowerCase() !== requestID.toLowerCase()) throw new Error('Unexpected power receipt');
+      if (receipt.phase === 'verified') return;
+      if (!['queued', 'applying'].includes(receipt.phase)) throw new Error(receipt.error || 'Monitor power was not verified');
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    throw new Error('Monitor power verification timed out');
+  }
 }
 
 export function assignIdentifiers(identity, presets) {
@@ -35,37 +48,54 @@ export function assignIdentifiers(identity, presets) {
 }
 
 export function buildAccessories(presets, identity, client) {
+  if (!Array.isArray(presets) || presets.length > 100) throw new Error('OpenDDPM supports up to 100 presets');
   const identifiers = assignIdentifiers(identity, presets);
+  // Accessory Information and Television occupy two of HAP's 100 services.
+  const tvPresets = presets.slice(0, 98);
+  const tvIdentifiers = new Map(tvPresets.map(preset => [preset.id, identifiers[preset.id]]));
   const television = new Accessory('OpenDDPM Monitor', uuid.generate(`openddpm:tv:${identity.seed}`));
   television.category = Categories.TELEVISION;
   television.getService(Service.AccessoryInformation)
     .setCharacteristic(C.Manufacturer, 'OpenDDPM')
     .setCharacteristic(C.Model, 'Preset controller')
     .setCharacteristic(C.SerialNumber, identity.seed)
-    .setCharacteristic(C.FirmwareRevision, '0.5.0');
+    .setCharacteristic(C.FirmwareRevision, '0.6.0');
   const tv = television.addService(Service.Television, 'Monitor');
   tv.setCharacteristic(C.ConfiguredName, 'Monitor')
     .setCharacteristic(C.SleepDiscoveryMode, C.SleepDiscoveryMode.ALWAYS_DISCOVERABLE);
   let latest = null;
   const available = () => latest && Date.now() - latest.received < 12000 && latest.value.configured;
+  const requireObservation = (powerOnly = false) => {
+    const state = latest?.value.state;
+    const age = Date.now() - Date.parse(powerOnly ? state?.powerObservedAt ?? state?.observedAt : state?.observedAt);
+    const sampled = Date.parse(state?.sampledAt ?? state?.observedAt);
+    const recentQuiet = state?.quietObservation && Number.isFinite(sampled) && Date.now() - sampled <= 15000;
+    if (!available() || state?.phase !== 'verified' || !Number.isFinite(age) || age < -1000 ||
+        (age > 15000 && !recentQuiet)) throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  };
   const confirmedID = () => {
-    if (!available() || ['queued', 'applying'].includes(latest.value.state.phase) || !latest.value.state.observedAt || Date.now() - Date.parse(latest.value.state.observedAt) > 15000) throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    return latest.value.state.verifiedPresetID;
+    requireObservation();
+    return tvIdentifiers.get(latest.value.state.verifiedPresetID) || 0;
+  };
+  const confirmedPower = () => {
+    requireObservation(true);
+    const value = latest.value;
+    if (value.power === 'unknown' || typeof value.isPoweredOn !== 'boolean')
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    return value.isPoweredOn ? C.Active.ACTIVE : C.Active.INACTIVE;
   };
   tv.getCharacteristic(C.Active).onGet(() => {
-    if (!available() || ['failed', 'unverified', 'unavailable'].includes(latest.value.state.phase)) throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    const isPoweredOn = latest.value.isPoweredOn ?? (latest.value.state?.monitor?.power !== 4);
-    return isPoweredOn ? C.Active.ACTIVE : C.Active.INACTIVE;
+    return confirmedPower();
   }).onSet(async value => {
     const on = value === C.Active.ACTIVE;
     try { await client.setPower(on); } catch { throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE); }
   });
-  tv.getCharacteristic(C.ActiveIdentifier).onGet(() => identifiers[confirmedID()] || 0).onSet(async value => {
-    const preset = presets.find(p => identifiers[p.id] === value && !p.blocked);
+  tv.getCharacteristic(C.ActiveIdentifier).onGet(confirmedID).onSet(async value => {
+    const preset = tvPresets.find(p => identifiers[p.id] === value && !p.blocked);
     if (!preset) throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
     try {
       if (latest && (latest.value.isPoweredOn === false || latest.value.state?.monitor?.power === 4)) {
-        await client.setPower(true);
+        await client.setPower(true, true);
       }
       await client.apply(preset.id);
     } catch { throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE); }
@@ -76,7 +106,7 @@ export function buildAccessories(presets, identity, client) {
   });
   const sceneBridge = new Bridge('OpenDDPM Scenes', uuid.generate(`openddpm:scenes:${identity.seed}`));
   const switches = [];
-  for (const preset of presets) {
+  for (const preset of tvPresets) {
     const input = television.addService(Service.InputSource, preset.name, preset.id);
     input.setCharacteristic(C.Identifier, identifiers[preset.id])
       .setCharacteristic(C.ConfiguredName, preset.name)
@@ -84,6 +114,8 @@ export function buildAccessories(presets, identity, client) {
       .setCharacteristic(C.IsConfigured, preset.blocked ? C.IsConfigured.NOT_CONFIGURED : C.IsConfigured.CONFIGURED)
       .setCharacteristic(C.CurrentVisibilityState, preset.blocked ? C.CurrentVisibilityState.HIDDEN : C.CurrentVisibilityState.SHOWN);
     tv.addLinkedService(input);
+  }
+  for (const preset of presets) {
     const accessory = new Accessory(preset.name, uuid.generate(`openddpm:preset:${preset.id}`));
     const service = accessory.addService(Service.Switch, preset.name);
     // Momentary switches trigger scenes without falsely claiming a monitor state.
@@ -101,9 +133,8 @@ export function buildAccessories(presets, identity, client) {
     acceptStatus(value) {
       latest = { value, received: Date.now() };
       try {
-        const isPoweredOn = value.isPoweredOn ?? (value.state?.monitor?.power !== 4);
-        tv.updateCharacteristic(C.Active, isPoweredOn ? C.Active.ACTIVE : C.Active.INACTIVE);
-        tv.updateCharacteristic(C.ActiveIdentifier, identifiers[confirmedID()] || 0);
+        tv.updateCharacteristic(C.Active, confirmedPower());
+        tv.updateCharacteristic(C.ActiveIdentifier, confirmedID());
       } catch { /* retain last observation, GET reports unavailable */ }
     },
     clearStatus() { latest = null; },
@@ -139,6 +170,7 @@ export async function startBridge(directory = path.join(os.homedir(), 'Library/A
   }
   const client = new OpenDDPMClient(path.join(directory, '..', 'control.json'));
   let controller = null, presetSignature = '', polling = false;
+  let pairingSignature;
   const healthPath = path.join(directory, 'health.json');
   async function publish(presets) {
     if (controller) { await controller.television.unpublish(); if (scenesEnabled) await controller.sceneBridge.unpublish(); }
@@ -148,7 +180,6 @@ export async function startBridge(directory = path.join(os.homedir(), 'Library/A
     if (scenesEnabled) await controller.sceneBridge.publish({ username: identity.scenes, pincode: identity.pin, category: Categories.BRIDGE, port: 57573 });
     await QRCode.toFile(path.join(directory, 'television.png'), controller.television.setupURI(), { width: 240, margin: 2 });
     if (scenesEnabled) await QRCode.toFile(path.join(directory, 'scenes.png'), controller.sceneBridge.setupURI(), { width: 240, margin: 2 });
-    await privateJSON(path.join(directory, 'pairing.json'), { pin: identity.pin, scenesEnabled, televisionPaired: (AccessoryInfo.load(identity.tv)?.paired() ?? false), scenesPaired: (AccessoryInfo.load(identity.scenes)?.paired() ?? false) });
     presetSignature = JSON.stringify(presets);
   }
   async function poll() {
@@ -156,12 +187,17 @@ export async function startBridge(directory = path.join(os.homedir(), 'Library/A
     polling = true;
     try {
       const presets = await client.presets();
-      if (!Array.isArray(presets) || presets.length > 90) throw new Error('HomeKit supports up to 90 OpenDDPM presets');
       if (JSON.stringify(presets) !== presetSignature) await publish(presets);
       const status = await client.status();
       controller.acceptStatus(status);
       if (!status.busy) await client.refresh();
-      await privateJSON(path.join(directory, 'pairing.json'), { pin: identity.pin, scenesEnabled, televisionPaired: (AccessoryInfo.load(identity.tv)?.paired() ?? false), scenesPaired: (AccessoryInfo.load(identity.scenes)?.paired() ?? false) });
+      const pairing = { pin: identity.pin, scenesEnabled, televisionPaired: AccessoryInfo.load(identity.tv)?.paired() ?? false, scenesPaired: AccessoryInfo.load(identity.scenes)?.paired() ?? false };
+      const signature = JSON.stringify(pairing);
+      const pairingFile = path.join(directory, 'pairing.json');
+      if (signature !== pairingSignature || !(await fs.stat(pairingFile).catch(() => null))) {
+        await privateJSON(pairingFile, pairing);
+        pairingSignature = signature;
+      }
       await privateJSON(healthPath, { running: true, connected: true, time: new Date().toISOString() });
     } catch (error) {
       controller?.clearStatus();

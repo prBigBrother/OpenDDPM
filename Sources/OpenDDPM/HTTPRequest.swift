@@ -5,6 +5,25 @@ struct HTTPRequest {
     var path: String
     var headers: [String: String]
     var body: Data
+    func powerIntent() throws -> Bool {
+        struct Intent: Decodable { let active: Bool?; let power: String? }
+        struct Numeric: Decodable { let power: Int }
+        guard let object = try JSONSerialization.jsonObject(with: body) as? [String: Any], object.count == 1 else {
+            throw ControlError.message("Specify either active or power.")
+        }
+        if let intent = try? JSONDecoder().decode(Intent.self, from: body) {
+            if let active = intent.active { return active }
+            switch intent.power?.lowercased() {
+            case "on", "active", "1": return true
+            case "off", "standby", "4", "0": return false
+            default: break
+            }
+        } else if let numeric = try? JSONDecoder().decode(Numeric.self, from: body).power {
+            if numeric == 1 { return true }
+            if numeric == 0 || numeric == 4 { return false }
+        }
+        throw ControlError.message("Expected active (boolean) or a supported monitor power value.")
+    }
     static func parse(_ data: Data) throws -> Self? {
         guard data.count <= 16_384 else { throw ControlError.message("Request too large.") }
         guard let separator = data.range(of: Data("\r\n\r\n".utf8)),

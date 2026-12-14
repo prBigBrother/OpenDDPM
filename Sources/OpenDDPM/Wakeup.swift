@@ -3,6 +3,7 @@ import Foundation
 struct WakeConfiguration: Codable {
     var enabled = false
     var endpoint = "http://192.168.100.228"
+    var token: String? = nil
     // Store BLE identity addresses, never transient connection slots.
     var inputs: [String: String] = [:]
     var deviceNames: [String: String]? = nil
@@ -34,8 +35,15 @@ struct WakeStatus: Decodable {
     var wake_busy: Bool
 }
 
+private final class WakeRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    static let shared = WakeRedirectPolicy()
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
 struct WakeClient {
-    var session: URLSession = .shared
+    static let commandSession = URLSession(configuration: .ephemeral, delegate: WakeRedirectPolicy.shared, delegateQueue: nil)
+    var session: URLSession = commandSession
     func request(_ configuration: WakeConfiguration, path: String, method: String = "GET") async throws -> Data {
         guard let base = URLComponents(string: configuration.endpoint),
               ["http", "https"].contains(base.scheme ?? ""), base.host != nil,
@@ -44,6 +52,7 @@ struct WakeClient {
         else { throw ControlError.message("Enter the ESP32 HTTP address in Setup.") }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
         request.httpMethod = method
+        if let token = configuration.token, !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ControlError.message("ESP32 rejected the wake request. Refresh its device list and try again.")

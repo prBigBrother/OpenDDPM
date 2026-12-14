@@ -8,8 +8,27 @@ on:
 permissions:
   contents: read
 jobs:
+  esp32-homekit:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare pinned HomeKit dependencies
+        run: python3 scripts/bootstrap-homekit-controller.py
+      - name: Compile firmware with test-only credentials
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          idf.py -C firmware/monitor-controller/homekit-controller \
+            -DIDF_TARGET=esp32c3 -DSDKCONFIG_DEFAULTS=sdkconfig.defaults.c3 \
+            -DOPENDDPM_PRIVATE_CONFIG_DIR="$GITHUB_WORKSPACE/tests/fixtures/esp32-private" build
+          test "$(stat --format=%s firmware/monitor-controller/homekit-controller/build/openddpm_homekit_controller.bin)" -le 3145728
   macos:
     runs-on: macos-26
+    env:
+      # Public GitHub artifacts omit the ESP32 settings tab. Mac HomeKit remains available.
+      ENABLE_ESP32_SETTINGS: '0'
+      REQUIRE_ESP32_SETTINGS: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,10 +41,18 @@ jobs:
       - name: Bluetooth wake retry policy
         run: python3 firmware/bt-wakeup/tests/check_retry_policy.py
       - name: Build universal app
-        run: ./scripts/build.sh
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          ./scripts/build.sh
       - name: Package
+        id: package
         run: ./scripts/package.sh
       - uses: actions/upload-artifact@v4
         with:
           name: OpenDDPM-universal
-          path: dist/*
+          if-no-files-found: error
+          path: |
+            dist/${{ steps.package.outputs.version }}/OpenDDPM-${{ steps.package.outputs.version }}-universal.zip
+            dist/${{ steps.package.outputs.version }}/OpenDDPM-${{ steps.package.outputs.version }}-universal.dmg
+            dist/${{ steps.package.outputs.version }}/SHA256SUMS.txt

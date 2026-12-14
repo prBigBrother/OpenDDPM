@@ -5,6 +5,7 @@ final class PictureTransport: MonitorTransport {
     var writes = [(Int, Int)]()
     var ignoreWrites = false
     var failingReads = 0
+    var interrupted: [Bool] = []
     func run(_ arguments: [String], timeout: TimeInterval) throws -> String {
         if arguments[0] == "list" { return "[{\"serial\":\"TEST\",\"displayID\":42}]" }
         let register = Int(arguments[2].dropFirst(2), radix: 16)!
@@ -14,6 +15,7 @@ final class PictureTransport: MonitorTransport {
             if !ignoreWrites { registers[register] = value }
             return ""
         }
+        if !interrupted.isEmpty, !interrupted.removeFirst() { throw ControlError.message("Interrupted read") }
         if failingReads > 0 { failingReads -= 1; throw ControlError.message("Transient DDC failure") }
         guard let value = registers[register] else { throw ControlError.message("Unsupported") }
         return String(value)
@@ -63,6 +65,10 @@ struct PictureTests {
         let retried = try await engine.writePicture(0x10, value: 60, serial: "TEST")
         precondition(retried == 60 && transport.writes.count == writesBeforeRetry + 1,
                      "Transient read failures must recover without repeating the write")
+        transport.interrupted = [true, false, true, true]
+        let previousWrites = transport.writes.count
+        _ = try await engine.writePicture(0x12, value: 55, serial: "TEST")
+        precondition(transport.interrupted.isEmpty && transport.writes.count == previousWrites + 1)
         transport.ignoreWrites = true
         do {
             _ = try await engine.writePicture(0x10, value: 50, serial: "TEST")
